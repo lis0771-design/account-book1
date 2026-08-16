@@ -45,15 +45,6 @@ function getErrorMessage(error: unknown, fallback: string) {
   return fallback;
 }
 
-function isMissingTotalsTable(error: unknown) {
-  return Boolean(
-    error &&
-      typeof error === "object" &&
-      "code" in error &&
-      error.code === "PGRST205",
-  );
-}
-
 function formatDate(value: string) {
   return new Intl.DateTimeFormat("ko-KR", {
     year: "numeric",
@@ -74,20 +65,9 @@ export default function AccountBook() {
   const descriptionRef = useRef<HTMLInputElement>(null);
 
   const total = useMemo(
-    () => expenses.reduce((sum, expense) => sum + expense.amount, 0),
+    () => expenses.reduce((sum, expense) => sum + Number(expense.amount || 0), 0),
     [expenses],
   );
-
-  async function syncTotalToSupabase(nextExpenses: Expense[]) {
-    const totalAmount = nextExpenses.reduce((sum, expense) => sum + expense.amount, 0);
-    const { error } = await supabase.from("expense_totals").upsert({
-      id: 1,
-      total_amount: totalAmount,
-      updated_at: new Date().toISOString(),
-    });
-
-    return error;
-  }
 
   useEffect(() => {
     let cancelled = false;
@@ -109,17 +89,8 @@ export default function AccountBook() {
         return;
       }
 
-      const nextExpenses = data ?? [];
-      setExpenses(nextExpenses);
-
-      const syncError = await syncTotalToSupabase(nextExpenses);
-      if (syncError && !isMissingTotalsTable(syncError) && !cancelled) {
-        setErrorMessage(getErrorMessage(syncError, "총 지출을 Supabase에 저장하지 못했습니다."));
-      }
-
-      if (!cancelled) {
-        setIsLoading(false);
-      }
+      setExpenses(data ?? []);
+      setIsLoading(false);
     }
 
     void loadExpenses();
@@ -158,9 +129,7 @@ export default function AccountBook() {
       }
 
       if (data) {
-        const nextExpenses = [data, ...expenses];
-        setExpenses(nextExpenses);
-        await syncTotalToSupabase(nextExpenses);
+        setExpenses((current) => [data, ...current]);
       }
 
       setDate("");
@@ -190,9 +159,7 @@ export default function AccountBook() {
         throw error;
       }
 
-      const nextExpenses = expenses.filter((expense) => expense.id !== id);
-      setExpenses(nextExpenses);
-      await syncTotalToSupabase(nextExpenses);
+      setExpenses((current) => current.filter((expense) => expense.id !== id));
     } catch (error) {
       setErrorMessage(getErrorMessage(error, "삭제에 실패했습니다."));
     } finally {
@@ -279,18 +246,12 @@ export default function AccountBook() {
       </form>
 
       <section className="w-full min-w-0">
-        <div className="mb-8 flex items-end justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-[13px] font-medium tracking-wide text-muted">총 지출</p>
-            <div className="mt-3">
-              {expenses.length > 0 ? (
-                <Amount value={total} size="xl" />
-              ) : (
-                <p className="text-[22px] font-medium tracking-tight text-muted">아직 기록이 없습니다</p>
-              )}
-            </div>
+        <div className="mb-6 rounded-2xl bg-white px-5 py-6 sm:px-6">
+          <p className="text-[13px] font-medium tracking-wide text-muted">지출 내역 · 총지출</p>
+          <div className="mt-4 flex items-end justify-between gap-4">
+            <Amount value={total} size="xl" />
+            <p className="shrink-0 pb-1 text-[15px] text-muted">{expenses.length}건</p>
           </div>
-          <p className="shrink-0 pb-1 text-[15px] text-muted">{expenses.length}건</p>
         </div>
 
         {isLoading ? (

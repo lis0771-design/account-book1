@@ -16,9 +16,3 @@ export type Expense = {
   amount: number;
   description: string;
 };
-
-export type ExpenseTotal = {
-  id: number;
-  total_amount: number;
-  updated_at: string;
-};
