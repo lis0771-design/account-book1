@@ -1,68 +1,46 @@
 "use client";
 
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { supabase, type Expense } from "@/lib/supabase";
+
+type ChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+};
 
 function formatAmount(value: number) {
   return new Intl.NumberFormat("ko-KR").format(value);
 }
 
-function Amount({
-  value,
-  size = "md",
-}: {
-  value: number;
-  size?: "md" | "xl";
-}) {
-  const numberClass =
-    size === "xl"
-      ? "text-[40px] leading-none sm:text-5xl"
-      : "text-[26px] leading-none sm:text-[28px]";
-
-  return (
-    <span className="inline-flex items-baseline gap-1 text-foreground">
-      <span
-        className={`font-[family-name:var(--font-amount)] font-medium tabular-nums tracking-tight ${numberClass}`}
-      >
-        {formatAmount(value)}
-      </span>
-      <span className={size === "xl" ? "text-lg text-muted" : "text-sm text-muted"}>원</span>
-    </span>
-  );
-}
-
-function getErrorMessage(error: unknown, fallback: string) {
-  if (
-    error &&
-    typeof error === "object" &&
-    "message" in error &&
-    typeof error.message === "string" &&
-    error.message
-  ) {
-    return error.message;
-  }
-
-  return fallback;
-}
-
 function formatDate(value: string) {
   return new Intl.DateTimeFormat("ko-KR", {
-    year: "numeric",
-    month: "long",
+    month: "short",
     day: "numeric",
     weekday: "short",
   }).format(new Date(`${value}T00:00:00`));
 }
 
+function createId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export default function AccountBook() {
-  const [date, setDate] = useState("");
-  const [amount, setAmount] = useState("");
   const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      id: "welcome",
+      role: "assistant",
+      content:
+        "안녕하세요. 쓴 돈을 편하게 말씀해 주세요. 예: 오늘 점심 8,000원\n이번 달 총 지출이 얼마야? 처럼 질문도 할 수 있어요.",
+    },
+  ]);
+  const [draft, setDraft] = useState("");
   const [isLoading, setIsLoading] = useState(true);
-  const [isSaving, setIsSaving] = useState(false);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [isSending, setIsSending] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  const descriptionRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const total = useMemo(
     () => expenses.reduce((sum, expense) => sum + Number(expense.amount || 0), 0),
@@ -100,197 +78,186 @@ export default function AccountBook() {
     };
   }, []);
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setErrorMessage("");
+  useEffect(() => {
+    const element = listRef.current;
+    if (!element) {
+      return;
+    }
+    element.scrollTop = element.scrollHeight;
+  }, [messages, isSending]);
 
-    const parsedAmount = Number(amount.replaceAll(",", ""));
-    const description = descriptionRef.current?.value.trim() ?? "";
-    if (!date || !description || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      setErrorMessage("날짜, 금액, 내용을 모두 입력해 주세요.");
+  async function handleSubmit(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    const text = draft.trim();
+    if (!text || isSending) {
       return;
     }
 
-    setIsSaving(true);
+    const userMessage: ChatMessage = {
+      id: createId(),
+      role: "user",
+      content: text,
+    };
+    const nextMessages = [...messages, userMessage];
 
-    try {
-      const { data, error } = await supabase
-        .from("expenses")
-        .insert({
-          date,
-          amount: parsedAmount,
-          description,
-        })
-        .select("id, created_at, date, amount, description")
-        .single();
-
-      if (error) {
-        throw error;
-      }
-
-      if (data) {
-        setExpenses((current) => [data, ...current]);
-      }
-
-      setDate("");
-      setAmount("");
-      if (descriptionRef.current) {
-        descriptionRef.current.value = "";
-      }
-    } catch (error) {
-      setErrorMessage(getErrorMessage(error, "저장에 실패했습니다."));
-    } finally {
-      setIsSaving(false);
-    }
-  }
-
-  async function handleDelete(id: number) {
-    if (!window.confirm("이 내역을 삭제할까요?")) {
-      return;
-    }
-
+    setDraft("");
     setErrorMessage("");
-    setDeletingId(id);
+    setMessages(nextMessages);
+    setIsSending(true);
 
     try {
-      const { error } = await supabase.from("expenses").delete().eq("id", id);
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: text,
+          history: nextMessages.slice(0, -1).map(({ role, content }) => ({ role, content })),
+        }),
+      });
+      const payload = (await response.json()) as {
+        reply?: string;
+        expense?: Expense | null;
+        error?: string;
+      };
 
-      if (error) {
-        throw error;
+      if (!response.ok) {
+        throw new Error(payload.error || "Gemini API에 연결하지 못했습니다.");
       }
 
-      setExpenses((current) => current.filter((expense) => expense.id !== id));
+      setMessages((current) => [
+        ...current,
+        {
+          id: createId(),
+          role: "assistant",
+          content: payload.reply || "확인했어요.",
+        },
+      ]);
+
+      if (payload.expense) {
+        setExpenses((current) => [payload.expense as Expense, ...current]);
+      }
     } catch (error) {
-      setErrorMessage(getErrorMessage(error, "삭제에 실패했습니다."));
+      setErrorMessage(error instanceof Error ? error.message : "전송에 실패했습니다.");
+      setMessages((current) => [
+        ...current,
+        {
+          id: createId(),
+          role: "assistant",
+          content: error instanceof Error ? error.message : "지금은 답을 만들지 못했어요. 잠시 후 다시 보내 주세요.",
+        },
+      ]);
     } finally {
-      setDeletingId(null);
+      setIsSending(false);
+      inputRef.current?.focus();
     }
   }
 
-  const fieldClassName =
-    "hover-field h-14 w-full min-w-0 rounded-xl bg-field px-4 text-[17px] text-foreground outline-none transition-colors duration-200 placeholder:text-muted focus:bg-[#e4e4ea] sm:h-12";
+  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      void handleSubmit();
+    }
+  }
 
   return (
-    <div className="flex w-full min-w-0 max-w-lg flex-col gap-14 sm:gap-16">
-      <form onSubmit={handleSubmit} className="w-full">
-        <div className="mb-8">
-          <p className="text-[13px] font-medium tracking-wide text-muted">지출 입력</p>
-          <h2 className="mt-2 text-[22px] font-semibold leading-snug tracking-tight text-foreground sm:text-2xl">
-            오늘의 소비를 기록해 보세요
-          </h2>
-        </div>
+    <div className="flex h-[100dvh] w-full flex-col bg-[#b9d0e1]">
+      <header className="flex h-14 shrink-0 items-center justify-center bg-white/90 px-4 backdrop-blur">
+        <h1 className="text-[17px] font-semibold tracking-tight text-foreground">AI 가계부 챗봇</h1>
+      </header>
 
-        <div className="flex flex-col gap-6 rounded-2xl bg-white px-5 py-6 sm:gap-7 sm:px-6 sm:py-7">
-          <label className="flex min-w-0 flex-col gap-2.5">
-            <span className="text-[13px] font-medium text-muted">날짜</span>
-            <input
-              type="date"
-              value={date}
-              onChange={(event) => setDate(event.target.value)}
-              required
-              className={fieldClassName}
-            />
-          </label>
-
-          <label className="flex min-w-0 flex-col gap-2.5">
-            <span className="text-[13px] font-medium text-muted">금액</span>
-            <div className="relative">
-              <input
-                type="text"
-                lang="ko"
-                inputMode="numeric"
-                pattern="[0-9]*"
-                autoComplete="off"
-                value={amount}
-                onChange={(event) => setAmount(event.target.value.replace(/\D/g, ""))}
-                placeholder="0"
-                required
-                className={`${fieldClassName} pr-12 font-[family-name:var(--font-amount)] text-2xl font-medium tabular-nums tracking-tight`}
-              />
-              <span className="pointer-events-none absolute inset-y-0 right-4 flex items-center text-[15px] text-muted">
-                원
-              </span>
-            </div>
-          </label>
-
-          <label className="flex min-w-0 flex-col gap-2.5">
-            <span className="text-[13px] font-medium text-muted">내용</span>
-            <input
-              ref={descriptionRef}
-              type="text"
-              lang="ko"
-              inputMode="text"
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-              placeholder="예: 점심식사, 교통비"
-              required
-              style={{ imeMode: "active" }}
-              className={`${fieldClassName} [ime-mode:active]`}
-            />
-          </label>
-        </div>
-
-        {errorMessage ? (
-          <p className="mt-5 text-[15px] leading-relaxed text-muted">{errorMessage}</p>
-        ) : null}
-
-        <button
-          type="submit"
-          disabled={isSaving}
-          className="hover-press mt-8 h-14 w-full cursor-pointer touch-manipulation rounded-xl bg-accent text-[17px] font-medium text-white transition-colors duration-200 hover:bg-[#004fa3] focus:outline-none active:bg-[#003e82] disabled:cursor-not-allowed disabled:bg-[#9ec9f5] disabled:hover:bg-[#9ec9f5] sm:h-12"
-        >
-          {isSaving ? "저장 중..." : "저장하기"}
-        </button>
-      </form>
-
-      <section className="w-full min-w-0">
-        <div className="mb-6 rounded-2xl bg-white px-5 py-6 sm:px-6">
-          <p className="text-[13px] font-medium tracking-wide text-muted">지출 내역 · 총지출</p>
-          <div className="mt-4 flex items-end justify-between gap-4">
-            <Amount value={total} size="xl" />
-            <p className="shrink-0 pb-1 text-[15px] text-muted">{expenses.length}건</p>
-          </div>
-        </div>
-
-        {isLoading ? (
-          <p className="py-12 text-center text-[15px] text-muted">지출 내역을 불러오는 중입니다.</p>
-        ) : expenses.length === 0 ? (
-          <p className="py-12 text-center text-[15px] leading-relaxed text-muted">
-            날짜, 금액, 내용을 입력하고 저장하면 여기에 표시됩니다.
+      <section className="shrink-0 border-b border-black/5 bg-white/70 px-3 py-3">
+        <div className="mb-2 flex items-baseline justify-between px-1">
+          <p className="text-[13px] font-medium text-muted">저장된 지출 내역</p>
+          <p className="font-[family-name:var(--font-amount)] text-[13px] tabular-nums text-muted">
+            총 {formatAmount(total)}원
           </p>
-        ) : (
-          <ul className="flex flex-col gap-3">
-            {expenses.map((expense) => (
-              <li
-                key={expense.id}
-                className="hover-card rounded-2xl bg-white px-5 py-5 transition-colors duration-200 hover:bg-[#e8e8ed] sm:px-6"
-              >
-                <div className="flex items-start justify-between gap-6">
+        </div>
+        <div className="max-h-40 overflow-y-auto overscroll-contain">
+          {isLoading ? (
+            <p className="py-6 text-center text-[13px] text-muted">내역을 불러오는 중입니다.</p>
+          ) : expenses.length === 0 ? (
+            <p className="py-6 text-center text-[13px] text-muted">아직 저장된 지출이 없습니다.</p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {expenses.map((expense) => (
+                <li
+                  key={expense.id}
+                  className="flex items-center justify-between gap-3 rounded-2xl bg-white px-4 py-3"
+                >
                   <div className="min-w-0">
-                    <p className="truncate text-[17px] font-medium tracking-tight text-foreground">
-                      {expense.description}
-                    </p>
-                    <p className="mt-1 text-[13px] text-muted">{formatDate(expense.date)}</p>
+                    <p className="truncate text-[15px] font-medium text-foreground">{expense.description}</p>
+                    <p className="mt-0.5 text-[12px] text-muted">{formatDate(expense.date)}</p>
                   </div>
-                  <div className="flex shrink-0 flex-col items-end gap-3">
-                    <Amount value={expense.amount} />
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(expense.id)}
-                      disabled={deletingId === expense.id}
-                      className="hover-ghost min-h-11 cursor-pointer touch-manipulation rounded-lg px-3 py-1.5 text-[15px] text-muted transition-colors duration-200 hover:bg-field hover:text-foreground focus:outline-none disabled:cursor-not-allowed disabled:text-[#c7c7cc] disabled:hover:bg-transparent sm:min-h-0"
-                    >
-                      {deletingId === expense.id ? "삭제 중..." : "삭제"}
-                    </button>
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
+                  <p className="shrink-0 font-[family-name:var(--font-amount)] text-[16px] font-medium tabular-nums tracking-tight">
+                    {formatAmount(expense.amount)}원
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </section>
+
+      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-4">
+        <ul className="mx-auto flex w-full max-w-lg flex-col gap-3">
+          {messages.map((message) => (
+            <li
+              key={message.id}
+              className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}
+            >
+              <p
+                className={`max-w-[78%] whitespace-pre-wrap break-words px-3.5 py-2.5 text-[16px] leading-relaxed ${
+                  message.role === "user"
+                    ? "rounded-[18px] rounded-br-sm bg-[#fee500] text-foreground"
+                    : "rounded-[18px] rounded-bl-sm bg-white text-foreground"
+                }`}
+              >
+                {message.content}
+              </p>
+            </li>
+          ))}
+          {isSending ? (
+            <li className="flex justify-start">
+              <p className="rounded-[18px] rounded-bl-sm bg-white px-3.5 py-2.5 text-[16px] text-muted">
+                입력 중...
+              </p>
+            </li>
+          ) : null}
+        </ul>
+      </div>
+
+      <form
+        onSubmit={(event) => void handleSubmit(event)}
+        className="shrink-0 bg-white px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+      >
+        {errorMessage ? <p className="mb-2 px-1 text-[13px] text-muted">{errorMessage}</p> : null}
+        <div className="mx-auto flex w-full max-w-lg items-end gap-2">
+          <input
+            ref={inputRef}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={handleKeyDown}
+            lang="ko"
+            type="text"
+            inputMode="text"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            placeholder="메시지를 입력하세요"
+            disabled={isSending}
+            style={{ imeMode: "active" }}
+            className="min-h-11 min-w-0 flex-1 rounded-[22px] bg-field px-4 py-2.5 text-[16px] text-foreground outline-none placeholder:text-muted [ime-mode:active]"
+          />
+          <button
+            type="submit"
+            disabled={isSending || !draft.trim()}
+            className="h-11 min-w-16 shrink-0 rounded-[22px] bg-[#fee500] px-4 text-[15px] font-medium text-foreground transition disabled:cursor-not-allowed disabled:bg-[#f3ecc0]"
+          >
+            전송
+          </button>
+        </div>
+      </form>
     </div>
   );
 }
